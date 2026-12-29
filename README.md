@@ -2,7 +2,7 @@
 
 Small, repeatable setup for Debian and Ubuntu LXC guests on Proxmox.
 
-The script installs common administration tools, installs the `xterm-ghostty` terminfo entry system-wide, creates the `rog` administrator account, configures sudo, installs Rog's public GitHub SSH keys, adds `/home/rog/AGENTS.md`, and enables SSH/Avahi when systemd is active. It also grants `rog` passwordless sudo for a small set of low-risk sysadmin commands; everything else still requires the password.
+The script installs common administration tools and the system-wide `xterm-ghostty` terminfo entry. It creates the `rog` and `jane` administrator accounts, installs their public GitHub SSH keys, and configures sudo. It also adds `/home/rog/AGENTS.md` and enables SSH and Avahi when systemd is active.
 
 ## Supported hosts
 
@@ -34,13 +34,13 @@ Run `opencode` as `rog` and use the `/connect` command to configure an LLM provi
 
 ## Passwordless sudo
 
-The `rog` account can run a small set of sysadmin commands with `sudo` without a password:
+The `rog` and `jane` accounts can run these sysadmin commands with `sudo` without a password:
 
 - `systemctl start`, `systemctl stop`, `systemctl restart`, and `systemctl status` for any unit.
 - `journalctl` for system logs.
 - `pvesh get`, `pct list`, and `qm list` when the Proxmox host tools are available.
 
-The rules live in `/etc/sudoers.d/rog-nopasswd`, validated with `visudo` and installed with mode `0440`, so every other command still requires `rog`'s password through the base `ALL` rule. `systemctl` is whitelisted per subcommand, never as bare `systemctl`. The Proxmox tools (`pvesh`, `pct`, `qm`) are host commands; on guests where they are absent the corresponding rules simply never match.
+The script validates `/etc/sudoers.d/rog-nopasswd` and `/etc/sudoers.d/jane-nopasswd` with `visudo` and installs them with mode `0440`. All other commands require the account's password through its base sudo rule. The rules grant individual `systemctl` subcommands. Proxmox commands apply on hosts where those tools are available.
 
 Ghostty's `xterm-ghostty` definition is compiled with `tic -x` into `/usr/share/terminfo`, making it available to all users and commands run through `sudo`.
 
@@ -85,12 +85,12 @@ The one-liner executes the current `main` branch as root. Review changes to the 
 ./setup.sh --github-user rogernolan
 ```
 
-The setup finishes non-interactively. Set the `rog` user's password afterward with `passwd rog`.
+The setup finishes non-interactively. For interactive sudo, set each user's password privately with `passwd rog` and `passwd jane`.
 
-Use a local public-key file instead of GitHub:
+Use local public-key files for either or both accounts:
 
 ```sh
-./setup.sh --ssh-public-key-file /path/to/rog.pub
+./setup.sh --ssh-public-key-file /path/to/rog.pub --jane-ssh-public-key-file /path/to/jane.pub
 ```
 
 Show planned actions without changing the host:
@@ -101,9 +101,9 @@ Show planned actions without changing the host:
 
 Options:
 
-- `--github-user USER` fetches keys from `https://github.com/USER.keys`; default: `rogernolan`.
-- `--ssh-public-key-file FILE` reads public keys from a local file.
-- `--no-ssh-key` skips SSH key installation explicitly.
+- `--github-user USER` sets Rog's GitHub key source. It defaults to `rogernolan`.
+- `--ssh-public-key-file FILE` sets a local key source for `rog`.
+- `--jane-ssh-public-key-file FILE` sets a local key source for `jane`. The default source is `https://github.com/JaneSales.keys`.
 - `--dry-run` prints planned changes and skips mutations/network fetches.
 - `--help` prints usage.
 
@@ -111,16 +111,14 @@ Options:
 
 - Only public SSH key text and validated repository payloads are downloaded from GitHub; downloaded shell code is never executed by the setup script.
 - SSH key lines are restricted to Ed25519, ECDSA, and RSA OpenSSH public keys and are deduplicated by key type and material.
-- The `rog` sudo rule is written to `/etc/sudoers.d/rog`, validated with `visudo`, and installed with mode `0440`.
+- The script validates the base sudo rules with `visudo` and installs them as `/etc/sudoers.d/rog` and `/etc/sudoers.d/jane` with mode `0440`.
 - Existing `/home/rog/AGENTS.md` is preserved. Existing user data and unrelated system configuration are not overwritten.
-- SSH public-key installation is mandatory. After at least one accepted key is installed for `rog`, the script warns and configures SSH to require public keys, disabling password, keyboard-interactive/challenge-response, GSSAPI/Kerberos, and empty-password authentication.
-- If no accepted SSH key is available, setup fails before SSH authentication hardening is applied. Use console access to recover from an unexpected key problem.
+- The script validates a public-key source for each account before creating either account or changing SSH authentication. It then installs both sets of keys and configures SSH to require public-key authentication.
 - The script does not configure firewall rules, change hostnames, change timezones, or customize shells.
 - Package upgrades can restart services or change system behavior. Run the script during a suitable maintenance window.
 - `en_GB.UTF-8` is generated so SSH sessions that request that locale do not produce Bash warnings; existing `LANG` and locale policy are otherwise preserved.
 - Repeat runs are expected and should converge without duplicate users, group membership, SSH keys, or guidance files.
 - The `rog`-local `xterm-ghostty` terminfo alias fixes `tmux` startup for the `rog` user only; other users need their own copy (or the client should send `TERM=ghostty`). The system-wide entry under `/usr/share/terminfo` is untouched.
-- Passwordless sudo is limited to `systemctl start/stop/restart/status`, `journalctl`, `pvesh get`, `pct list`, and `qm list`, in a separate `visudo`-validated `/etc/sudoers.d/rog-nopasswd` file with mode `0440`. All other commands require `rog`'s password via the base `ALL` rule.
 
 ## Caddy host manager
 
