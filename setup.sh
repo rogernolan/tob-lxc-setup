@@ -7,16 +7,18 @@ if [[ ${SETUP_TEST_MODE:-0} == 1 && -n ${SETUP_TEST_PATH:-} ]]; then
 fi
 export PATH
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=${SETUP_ROOT:-/}
 PAYLOAD_DIR=${SETUP_PAYLOAD_DIR:-"$SCRIPT_DIR/files"}
 GITHUB_USER=rogernolan
 SSH_PUBLIC_KEY_FILE=
+JANE_SSH_PUBLIC_KEY_FILE=
 DRY_RUN=0
 SUDOERS_TMP=
 NOPASSWD_TMP=
 GUIDANCE_TMP=
 TERMINFO_TMP=
+SSH_KEYS_DIR=
 PAYLOAD_URL=${SETUP_PAYLOAD_URL:-https://raw.githubusercontent.com/rogernolan/tob-lxc-setup/main/files/rog/AGENTS.md}
 TERMINFO_URL=${SETUP_TERMINFO_URL:-https://raw.githubusercontent.com/rogernolan/tob-lxc-setup/main/files/terminfo/ghostty.terminfo}
 
@@ -27,10 +29,11 @@ Usage: setup.sh [options]
 Configure a Debian or Ubuntu LXC for Rog's homelab.
 
 Options:
-  --github-user USER          Fetch SSH keys from github.com/USER.keys
-  --ssh-public-key-file FILE Install keys from a local public-key file
-  --dry-run                   Show planned changes without mutating the host
-  --help                      Show this help
+  --github-user USER               Fetch rog's keys from GitHub (default: rogernolan)
+  --ssh-public-key-file FILE      Use a local public-key file for rog
+  --jane-ssh-public-key-file FILE  Use a local file for jane (default: JaneSales on GitHub)
+  --dry-run                       Show planned changes without mutating the host
+  --help                          Show this help
 EOF
 }
 
@@ -81,6 +84,10 @@ cleanup() {
     if [[ -n "$TERMINFO_TMP" && -e "$TERMINFO_TMP" ]]; then
         rm -f -- "$TERMINFO_TMP"
     fi
+    if [[ -n "$SSH_KEYS_DIR" && -d "$SSH_KEYS_DIR" ]]; then
+        rm -f -- "$SSH_KEYS_DIR/rog" "$SSH_KEYS_DIR/jane"
+        rmdir -- "$SSH_KEYS_DIR"
+    fi
 }
 trap cleanup EXIT
 
@@ -95,6 +102,11 @@ parse_args() {
             --ssh-public-key-file)
                 (($# >= 2)) || die "--ssh-public-key-file requires a path"
                 SSH_PUBLIC_KEY_FILE=$2
+                shift 2
+                ;;
+            --jane-ssh-public-key-file)
+                (($# >= 2)) || die "--jane-ssh-public-key-file requires a path"
+                JANE_SSH_PUBLIC_KEY_FILE=$2
                 shift 2
                 ;;
             --dry-run)
@@ -117,7 +129,7 @@ validate_environment() {
         die 'run this setup from a root shell'
     fi
 
-    local os_release id
+    local os_release id key_file
     os_release=$(root_path /etc/os-release)
     [[ -r "$os_release" ]] || die "missing $os_release"
     id=
@@ -133,9 +145,11 @@ validate_environment() {
     esac
 
     [[ "$GITHUB_USER" =~ ^[A-Za-z0-9-]+$ ]] || die 'GitHub username contains unsupported characters'
-    if [[ -n "$SSH_PUBLIC_KEY_FILE" && ! -r "$SSH_PUBLIC_KEY_FILE" ]]; then
-        die "SSH public-key file is not readable: $SSH_PUBLIC_KEY_FILE"
-    fi
+    for key_file in "$SSH_PUBLIC_KEY_FILE" "$JANE_SSH_PUBLIC_KEY_FILE"; do
+        if [[ -n "$key_file" && ! -r "$key_file" ]]; then
+            die "SSH public-key file is not readable: $key_file"
+        fi
+    done
 }
 
 install_packages() {
@@ -237,7 +251,7 @@ install_opencode() {
 }
 
 user_exists() {
-    grep -q '^rog:' "$(root_path /etc/passwd)"
+    grep -q "^$1:" "$(root_path /etc/passwd)"
 }
 
 group_exists() {
@@ -245,59 +259,60 @@ group_exists() {
 }
 
 user_in_group() {
-    awk -F: -v group="$1" -v user=rog '$1 == group { n=split($4, members, ","); for (i = 1; i <= n; i++) if (members[i] == user) exit 0; exit 1 } END { if (NR == 0) exit 1 }' "$(root_path /etc/group)"
+    awk -F: -v user="$1" '$1 == "sudo" && index("," $4 ",", "," user ",") { found = 1 }
+        END { exit !found }' "$(root_path /etc/group)"
 }
 
 configure_user() {
-    if user_exists; then
-        log 'user rog already exists'
+    local user=$1
+    if user_exists "$user"; then
+        log "user $user already exists"
     else
-        log 'creating user rog'
-        run useradd --create-home --shell /bin/bash rog
+        log "creating user $user"
+        run useradd --create-home --user-group --shell /bin/bash "$user"
     fi
 
-    if ! group_exists sudo; then
-        log 'creating sudo group'
-        run groupadd sudo
-    fi
-    if user_exists && ! user_in_group sudo; then
-        log 'adding rog to sudo group'
-        run usermod --append --groups sudo rog
+    if ! user_in_group "$user"; then
+        log "adding $user to sudo group"
+        run usermod --append --groups sudo "$user"
     fi
 }
 
 configure_sudo() {
-    local sudoers_dir sudoers_file
+    local user=$1 sudoers_dir sudoers_file
     sudoers_dir=$(root_path /etc/sudoers.d)
-    sudoers_file="$sudoers_dir/rog"
+    sudoers_file="$sudoers_dir/$user"
     run mkdir -p "$sudoers_dir"
     if ((DRY_RUN)); then
         log "would install $sudoers_file"
         return
     fi
     SUDOERS_TMP=$(mktemp "$(root_path /tmp)/tob-lxc-setup.sudoers.XXXXXX")
-    printf 'rog ALL=(ALL:ALL) ALL\n' > "$SUDOERS_TMP"
+    printf '%s ALL=(ALL:ALL) ALL\n' "$user" > "$SUDOERS_TMP"
     visudo -cf "$SUDOERS_TMP" >/dev/null || die 'generated sudoers policy failed visudo validation'
     install -m 0440 "$SUDOERS_TMP" "$sudoers_file"
     chown root:root "$sudoers_file"
+    rm -f -- "$SUDOERS_TMP"
+    SUDOERS_TMP=
 }
 
 install_sudo_nopasswd() {
-    local sudoers_dir sudoers_file
+    local user=$1 sudoers_dir sudoers_file
     sudoers_dir=$(root_path /etc/sudoers.d)
-    sudoers_file="$sudoers_dir/rog-nopasswd"
+    sudoers_file="$sudoers_dir/$user-nopasswd"
     run mkdir -p "$sudoers_dir"
     if ((DRY_RUN)); then
         log "would install $sudoers_file"
         return
     fi
     NOPASSWD_TMP=$(mktemp "$(root_path /tmp)/tob-lxc-setup.nopasswd.XXXXXX")
-    cat > "$NOPASSWD_TMP" <<'EOF'
-rog ALL=(ALL:ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /usr/bin/systemctl restart *, /usr/bin/systemctl status *, /usr/bin/journalctl, /usr/bin/pvesh get *, /usr/sbin/pct list, /usr/sbin/qm list
-EOF
+    printf '%s ALL=(ALL:ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /usr/bin/systemctl restart *, /usr/bin/systemctl status *, /usr/bin/journalctl, /usr/bin/pvesh get *, /usr/sbin/pct list, /usr/sbin/qm list\n' \
+        "$user" > "$NOPASSWD_TMP"
     visudo -cf "$NOPASSWD_TMP" >/dev/null || die 'generated passwordless sudoers policy failed visudo validation'
     install -m 0440 "$NOPASSWD_TMP" "$sudoers_file"
     chown root:root "$sudoers_file"
+    rm -f -- "$NOPASSWD_TMP"
+    NOPASSWD_TMP=
 }
 
 install_rog_terminfo_alias() {
@@ -336,41 +351,52 @@ valid_key_line() {
     printf '%s' "$key_data" | base64 --decode >/dev/null 2>&1
 }
 
-install_ssh_keys() {
-    local key_source key_tmp ssh_dir authorized_keys line key_type key_data key_count
-    key_tmp=$(mktemp "$(root_path /tmp)/tob-lxc-setup.keys.XXXXXX")
-    trap 'rm -f -- "$key_tmp"; cleanup' RETURN
-
-    if [[ -n "$SSH_PUBLIC_KEY_FILE" ]]; then
-        key_source=$SSH_PUBLIC_KEY_FILE
-        cp -- "$key_source" "$key_tmp"
+stage_ssh_keys() {
+    local user=$1 github_user=$2 key_file=$3 url line has_key=0
+    if [[ -n "$key_file" ]]; then
+        cp -- "$key_file" "$SSH_KEYS_DIR/$user"
     else
-        key_source="https://github.com/${GITHUB_USER}.keys"
-        log "fetching SSH public keys from $key_source"
-        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$key_source" > "$key_tmp"
+        url="https://github.com/${github_user}.keys"
+        log "fetching SSH public keys for $user from $url"
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$url" > "$SSH_KEYS_DIR/$user" ||
+            die "failed to fetch SSH public keys for $user"
     fi
-
-    ssh_dir=$(root_path /home/rog/.ssh)
-    authorized_keys="$ssh_dir/authorized_keys"
-    run mkdir -p "$ssh_dir"
-    run chmod 0700 "$ssh_dir"
-    run touch "$authorized_keys"
-    run chmod 0600 "$authorized_keys"
-    run chown -R rog:rog "$ssh_dir"
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -z "$line" ]] && continue
-        valid_key_line "$line" || die 'SSH key source contains an invalid or unsupported public-key line'
+        valid_key_line "$line" || die "SSH key source for $user contains an invalid or unsupported public-key line"
+        has_key=1
+    done < "$SSH_KEYS_DIR/$user"
+    ((has_key)) || die "no SSH public key was installed for $user"
+}
+
+install_ssh_keys() {
+    local user=$1 user_home ssh_dir authorized_keys line key_type key_data
+    if ((DRY_RUN)); then
+        log "would install SSH keys for $user"
+        return
+    fi
+
+    user_home=$(root_path "/home/$user")
+    ssh_dir="$user_home/.ssh"
+    authorized_keys="$ssh_dir/authorized_keys"
+    [[ -d "$user_home" && ! -L "$user_home" && ! -L "$ssh_dir" && ! -L "$authorized_keys" ]] ||
+        die "unsafe home or SSH path for $user"
+    [[ ! -e "$authorized_keys" || -f "$authorized_keys" ]] ||
+        die "authorized_keys is not a regular file for $user"
+    mkdir -p "$ssh_dir"
+    chmod 0700 "$ssh_dir"
+    touch "$authorized_keys"
+    chmod 0600 "$authorized_keys"
+    chown "$user:$user" "$ssh_dir" "$authorized_keys"
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "$line" ]] && continue
         IFS=' ' read -r key_type key_data _ <<< "$line"
         if ! awk -F'[[:space:]]+' -v type="$key_type" -v data="$key_data" '$1 == type && $2 == data { found = 1 } END { exit !found }' "$authorized_keys" 2>/dev/null; then
             printf '%s\n' "$line" >> "$authorized_keys"
         fi
-    done < "$key_tmp"
-    rm -f -- "$key_tmp"
-    trap - RETURN
-
-    key_count=$(awk '$1 == "ssh-ed25519" || $1 == "ssh-rsa" || $1 ~ /^ecdsa-sha2-/ { count++ } END { print count + 0 }' "$authorized_keys")
-    ((key_count > 0)) || die 'no SSH public key was installed for rog'
+    done < "$SSH_KEYS_DIR/$user"
 }
 
 configure_ssh_authentication() {
@@ -450,27 +476,35 @@ manage_services() {
 }
 
 main() {
+    local user
     parse_args "$@"
     validate_environment
     install_packages
+    if ((!DRY_RUN)); then
+        SSH_KEYS_DIR=$(mktemp -d "$(root_path /tmp)/tob-lxc-setup.keys.XXXXXX")
+        stage_ssh_keys rog "$GITHUB_USER" "$SSH_PUBLIC_KEY_FILE"
+        stage_ssh_keys jane JaneSales "$JANE_SSH_PUBLIC_KEY_FILE"
+    fi
     install_ghostty_terminfo
     configure_locale
     install_codex
     install_opencode
-    configure_user
-    install_rog_terminfo_alias
-    configure_sudo
-    install_sudo_nopasswd
-    if ((DRY_RUN)); then
-        log 'would install SSH keys for rog'
-        configure_ssh_authentication
-    else
-        install_ssh_keys
-        configure_ssh_authentication
+    if ! group_exists sudo; then
+        log 'creating sudo group'
+        run groupadd sudo
     fi
+    for user in rog jane; do
+        configure_user "$user"
+        install_ssh_keys "$user"
+        configure_sudo "$user"
+        install_sudo_nopasswd "$user"
+    done
+    install_rog_terminfo_alias
+    configure_ssh_authentication
     install_user_guidance
     manage_services
     log 'LXC setup complete'
+    log 'ACTION REQUIRED: set a password for jane with: passwd jane'
     log 'ACTION REQUIRED: set a password for rog with: passwd rog'
 }
 

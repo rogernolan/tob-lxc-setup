@@ -10,7 +10,7 @@ Discover available VMIDs, templates, storage capacity and bridges. Establish hos
 
 ## Existing or newly created guest
 
-Read `setup.sh`, `README.md` and `files/rog/AGENTS.md`. Inspect guest `/etc/os-release`, identity, networking, disk space, existing `rog` account/keys, SSH and systemd state. Keep Proxmox console/`pct exec` access available: setup changes SSH authentication after installing keys.
+Read `setup.sh`, `README.md` and `files/rog/AGENTS.md`. Inspect guest `/etc/os-release`, identity, networking, disk space, existing `rog` and `jane` accounts and keys, and SSH and systemd state. Keep Proxmox console or `pct exec` access available while setup changes SSH authentication.
 
 Stage the reviewed checkout inside the guest, including `setup.sh` and `files/`. Transfer the same reviewed revision, preserving paths, instead of installing a second download. The script can fetch missing guidance/terminfo from `main`; include `files/rog/AGENTS.md` and `files/terminfo/ghostty.terminfo` to keep those payloads local. Public SSH keys still come from GitHub unless a local public-key file is selected.
 
@@ -21,10 +21,10 @@ bash setup.sh --dry-run --github-user rogernolan
 bash setup.sh --github-user rogernolan
 ```
 
-These commands require root, including preview. When invoking from the Mac, wrap the remote invocation with `rtk proxy ssh`; run the root command through authorized `sudo` or the Proxmox console. A local public key can instead be supplied with `--ssh-public-key-file PATH`. Current `setup.sh --help` and parser are authoritative; do not rely on historical README options unsupported by the parser.
+These commands require root, including preview. When invoking from the Mac, wrap the remote invocation with `rtk proxy ssh`. Run the root command through authorized `sudo` or the Proxmox console. Use `--ssh-public-key-file PATH` for Rog's local public keys and `--jane-ssh-public-key-file PATH` for Jane's. Refer to `setup.sh --help` for the current options.
 
-Setup upgrades packages, installs admin tools and Codex/OpenCode CLIs, configures the `rog` account/sudo rules, installs public keys, hardens SSH, installs Ghostty terminfo and starts SSH/Avahi when systemd is active. It preserves an existing `/home/rog/AGENTS.md`. It does not set hostname, timezone, network configuration or firewall policy. Treat those as separate work when requested; never run guest bootstrap on Proxmox itself.
+Setup upgrades packages, installs admin tools and Codex/OpenCode, configures SSH and sudo for `rog` and `jane`, installs Ghostty terminfo, and starts SSH and Avahi when systemd is active. It preserves an existing `/home/rog/AGENTS.md`. Set hostname, timezone, networking and firewall policy separately when requested. Run guest bootstrap inside the guest.
 
-Have Rog set `passwd rog` through a private console/terminal if a sudo password is needed. CLI provider sign-in is a separate manual step when requested, not evidence of failed bootstrap.
+Set the local sudo passwords privately with `passwd rog` and `passwd jane`. CLI provider sign-in remains a separate manual step.
 
 Verify a fresh SSH connection as `rog` before closing recovery access; inspect installed packages, sudo rules with `visudo`, SSH configuration with `sshd -t`, SSH/Avahi service state, and `infocmp xterm-ghostty` as `rog`. Report anything requiring manual sign-in. Configure the guest firewall separately using [firewall.md](firewall.md), and use [services.md](services.md) only when gateway publication is part of the request.

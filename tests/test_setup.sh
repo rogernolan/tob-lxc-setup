@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 SETUP_SCRIPT="$SCRIPT_DIR/setup.sh"
+ROG_TEST_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA rog@test'
+JANE_TEST_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA jane@test'
 
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
@@ -99,13 +101,17 @@ EOF
     cat > "$BIN/useradd" <<'EOF'
 #!/usr/bin/env bash
 printf 'useradd %s\n' "$*" >> "$TEST_CALLS"
-printf 'rog:x:1000:1000::/home/rog:/bin/bash\n' >> "$TEST_ROOT/etc/passwd"
-mkdir -p "$TEST_ROOT/home/rog"
+user=${!#}
+uid=$((1000 + $(wc -l < "$TEST_ROOT/etc/passwd")))
+printf '%s:x:%s:%s::/home/%s:/bin/bash\n' "$user" "$uid" "$uid" "$user" >> "$TEST_ROOT/etc/passwd"
+mkdir -p "$TEST_ROOT/home/$user"
 EOF
     cat > "$BIN/usermod" <<'EOF'
 #!/usr/bin/env bash
 printf 'usermod %s\n' "$*" >> "$TEST_CALLS"
-awk -F: 'BEGIN { OFS = ":" } $1 == "sudo" { $4 = "rog" } { print }' "$TEST_ROOT/etc/group" > "$TEST_ROOT/etc/group.tmp"
+awk -F: -v user="${!#}" 'BEGIN { OFS = ":" }
+    $1 == "sudo" { $4 = ($4 ? $4 "," : "") user }
+    { print }' "$TEST_ROOT/etc/group" > "$TEST_ROOT/etc/group.tmp"
 mv "$TEST_ROOT/etc/group.tmp" "$TEST_ROOT/etc/group"
 EOF
     cat > "$BIN/visudo" <<'EOF'
@@ -186,7 +192,9 @@ EOF
     cat > "$BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 printf 'curl %s\n' "$*" >> "$TEST_CALLS"
-if [[ "$*" == *'.keys'* ]]; then
+if [[ "$*" == *'github.com/JaneSales.keys' ]]; then
+    printf '%s\n' "$TEST_JANE_KEYS"
+elif [[ "$*" == *'.keys'* ]]; then
     printf '%s\n' "$TEST_KEYS"
 elif [[ "$*" == *'ghostty.terminfo'* ]]; then
     cat "$TEST_TERMINFO"
@@ -206,7 +214,8 @@ EOF
 }
 
 run_setup() {
-    TEST_ROOT="$ROOT" TEST_BIN="$BIN" TEST_CALLS="$FIXTURE/calls" TEST_KEYS="$KEYS" TEST_GUIDANCE="$SCRIPT_DIR/files/rog/AGENTS.md" TEST_TERMINFO="$SCRIPT_DIR/files/terminfo/ghostty.terminfo" \
+    TEST_ROOT="$ROOT" TEST_BIN="$BIN" TEST_CALLS="$FIXTURE/calls" TEST_KEYS="${KEYS-$ROG_TEST_KEY}" TEST_JANE_KEYS="${JANE_KEYS-$JANE_TEST_KEY}" \
+        TEST_GUIDANCE="$SCRIPT_DIR/files/rog/AGENTS.md" TEST_TERMINFO="$SCRIPT_DIR/files/terminfo/ghostty.terminfo" \
         PATH="$BIN:$PATH" SETUP_PATH_UNUSED=1 SETUP_ROOT="$ROOT" SETUP_TEST_MODE=1 SETUP_TEST_PATH="$BIN" \
         SETUP_PAYLOAD_DIR="${TEST_PAYLOAD_DIR:-$SCRIPT_DIR/files}" "$SETUP_SCRIPT" "$@" >"$FIXTURE/output" 2>&1
 }
@@ -228,9 +237,13 @@ test_rejects_unsupported_os() {
 
 test_dry_run_is_non_mutating() {
     make_fixture
-    TEST_ROOT="$ROOT" TEST_BIN="$BIN" TEST_CALLS="$FIXTURE/calls" PATH="$BIN:$PATH" SETUP_ROOT="$ROOT" SETUP_TEST_MODE=1 SETUP_TEST_PATH="$BIN" "$SETUP_SCRIPT" --dry-run
+    run_setup --dry-run
     assert_file_not_exists "$ROOT/etc/sudoers.d/rog"
     assert_file_not_exists "$ROOT/etc/sudoers.d/rog-nopasswd"
+    assert_file_not_exists "$ROOT/etc/sudoers.d/jane"
+    assert_file_not_exists "$ROOT/etc/sudoers.d/jane-nopasswd"
+    assert_file_not_exists "$ROOT/home/jane"
+    assert_contains 'would install SSH keys for jane' "$FIXTURE/output"
     assert_file_not_exists "$ROOT/home/rog/.terminfo/x/xterm-ghostty"
     assert_file_not_exists "$ROOT/home/rog/AGENTS.md"
     [[ ! -s "$FIXTURE/calls" ]] || fail 'dry-run executed mutating commands'
@@ -239,24 +252,35 @@ test_dry_run_is_non_mutating() {
 
 test_setup_is_idempotent() {
     make_fixture
-    KEYS='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA rog@test'
     key_file="$FIXTURE/rog.pub"
-    printf '%s\n%s\n' "$KEYS" "$KEYS" > "$key_file"
+    printf '%s\n%s\n' "$ROG_TEST_KEY" "$ROG_TEST_KEY" > "$key_file"
 
     run_setup --ssh-public-key-file "$key_file"
+    printf '# Existing Jane configuration\n' >> "$ROOT/home/jane/.ssh/authorized_keys"
     run_setup --ssh-public-key-file "$key_file"
 
     assert_file_exists "$ROOT/etc/sudoers.d/rog"
     assert_contains 'rog ALL=(ALL:ALL) ALL' "$ROOT/etc/sudoers.d/rog"
     assert_file_exists "$ROOT/etc/sudoers.d/rog-nopasswd"
     assert_count 1 'rog ALL=(ALL:ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /usr/bin/systemctl restart *, /usr/bin/systemctl status *, /usr/bin/journalctl, /usr/bin/pvesh get *, /usr/sbin/pct list, /usr/sbin/qm list' "$ROOT/etc/sudoers.d/rog-nopasswd"
+    assert_contains 'jane ALL=(ALL:ALL) ALL' "$ROOT/etc/sudoers.d/jane"
+    assert_count 1 'jane ALL=(ALL:ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /usr/bin/systemctl restart *, /usr/bin/systemctl status *, /usr/bin/journalctl, /usr/bin/pvesh get *, /usr/sbin/pct list, /usr/sbin/qm list' "$ROOT/etc/sudoers.d/jane-nopasswd"
+    assert_contains "visudo -cf $ROOT/tmp/tob-lxc-setup.sudoers." "$FIXTURE/calls"
+    assert_contains "chown root:root $ROOT/etc/sudoers.d/jane" "$FIXTURE/calls"
     assert_file_exists "$ROOT/home/rog/.terminfo/x/xterm-ghostty"
     assert_contains 'xterm-ghostty|ghostty|Ghostty terminal emulator,' "$ROOT/home/rog/.terminfo/x/xterm-ghostty"
     assert_count 4 'infocmp -x ghostty' "$FIXTURE/calls"
     assert_count 2 "tic -x -o $ROOT/tmp/tob-lxc-setup.terminfo-dir." "$FIXTURE/calls"
     assert_count 2 "install -m 0644 $ROOT/tmp/tob-lxc-setup.terminfo-dir." "$FIXTURE/calls"
     assert_file_exists "$ROOT/home/rog/.ssh/authorized_keys"
-    assert_count 1 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA rog@test' "$ROOT/home/rog/.ssh/authorized_keys"
+    assert_count 1 "$ROG_TEST_KEY" "$ROOT/home/rog/.ssh/authorized_keys"
+    assert_count 1 "$JANE_TEST_KEY" "$ROOT/home/jane/.ssh/authorized_keys"
+    assert_contains "chmod 0600 $ROOT/home/jane/.ssh/authorized_keys" "$FIXTURE/calls"
+    assert_contains '# Existing Jane configuration' "$ROOT/home/jane/.ssh/authorized_keys"
+    assert_not_contains 'rog@test' "$ROOT/home/jane/.ssh/authorized_keys"
+    assert_not_contains 'jane@test' "$ROOT/home/rog/.ssh/authorized_keys"
+    assert_count 2 'https://github.com/JaneSales.keys' "$FIXTURE/calls"
+    assert_not_contains 'https://github.com/rogernolan.keys' "$FIXTURE/calls"
     assert_contains 'PubkeyAuthentication yes' "$ROOT/etc/ssh/sshd_config.d/99-tob-lxc-setup.conf"
     assert_contains 'PasswordAuthentication no' "$ROOT/etc/ssh/sshd_config.d/99-tob-lxc-setup.conf"
     assert_contains 'KbdInteractiveAuthentication no' "$ROOT/etc/ssh/sshd_config.d/99-tob-lxc-setup.conf"
@@ -281,16 +305,48 @@ test_setup_is_idempotent() {
     assert_contains 'npm install --global @openai/codex' "$FIXTURE/calls"
     assert_contains 'npm install --global opencode-ai' "$FIXTURE/calls"
     assert_count 1 'usermod --append --groups sudo rog' "$FIXTURE/calls"
+    assert_count 1 'usermod --append --groups sudo jane' "$FIXTURE/calls"
+    assert_contains 'sudo:x:27:rog,jane' "$ROOT/etc/group"
+    assert_contains 'ACTION REQUIRED: set a password for jane with: passwd jane' "$FIXTURE/output"
     assert_contains 'ACTION REQUIRED: set a password for rog with: passwd rog' "$FIXTURE/output"
     [[ "$(tail -n 1 "$FIXTURE/output")" == 'INFO: ACTION REQUIRED: set a password for rog with: passwd rog' ]] || fail 'password reminder was not the final line'
     rm -rf "$FIXTURE"
 }
 
-test_existing_user_does_not_require_password() {
+test_default_ssh_key_sources() {
     make_fixture
     KEYS='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA rog@test'
     run_setup
+    assert_contains 'https://github.com/rogernolan.keys' "$FIXTURE/calls"
+    assert_contains 'https://github.com/JaneSales.keys' "$FIXTURE/calls"
     assert_contains 'ACTION REQUIRED: set a password for rog with: passwd rog' "$FIXTURE/output"
+    rm -rf "$FIXTURE"
+}
+
+test_uses_jane_local_key_file() {
+    make_fixture
+    key_file="$FIXTURE/jane.pub"
+    jane_local_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA jane@local'
+    printf '%s\n' "$jane_local_key" > "$key_file"
+
+    run_setup --jane-ssh-public-key-file "$key_file"
+    assert_contains "$jane_local_key" "$ROOT/home/jane/.ssh/authorized_keys"
+    assert_not_contains 'https://github.com/JaneSales.keys' "$FIXTURE/calls"
+    assert_contains 'https://github.com/rogernolan.keys' "$FIXTURE/calls"
+    rm -rf "$FIXTURE"
+}
+
+test_empty_jane_key_source_leaves_accounts_and_ssh_policy_untouched() {
+    make_fixture
+    if JANE_KEYS='' run_setup; then
+        fail 'empty Jane key source was accepted'
+    fi
+    assert_contains 'no SSH public key was installed for jane' "$FIXTURE/output"
+    assert_file_not_exists "$ROOT/home/rog"
+    assert_file_not_exists "$ROOT/home/jane"
+    assert_file_not_exists "$ROOT/etc/sudoers.d/jane"
+    assert_file_not_exists "$ROOT/etc/ssh/sshd_config.d/99-tob-lxc-setup.conf"
+    assert_not_contains 'sshd -t' "$FIXTURE/calls"
     rm -rf "$FIXTURE"
 }
 
@@ -357,7 +413,9 @@ test_help
 test_rejects_unsupported_os
 test_dry_run_is_non_mutating
 test_setup_is_idempotent
-test_existing_user_does_not_require_password
+test_default_ssh_key_sources
+test_uses_jane_local_key_file
+test_empty_jane_key_source_leaves_accounts_and_ssh_policy_untouched
 test_rejects_removed_no_ssh_key_option
 test_empty_key_source_does_not_harden_ssh
 test_installs_npm_separately_when_missing
